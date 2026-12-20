@@ -200,22 +200,17 @@ func AuthHeader(c Credential) string {
 	if c.isZero() {
 		return ""
 	}
-	payload := []byte(
-		`{"username":` + marshalString(c.Username) + `,"password":` + marshalString(c.Password) + `}`,
-	)
-	return base64.StdEncoding.EncodeToString(payload)
-}
-
-// marshalString JSON-encodes a single string, escaping it correctly. The auth
-// payload is assembled field by field so no marshaled struct carries a
-// password field.
-func marshalString(s string) string {
-	b, err := json.Marshal(s)
+	// A map (not a struct) keeps the wire shape {"username":...,"password":...}
+	// while encoding/json does all quoting/escaping.
+	payload, err := json.Marshal(map[string]string{
+		"username": c.Username,
+		"password": c.Password,
+	})
 	if err != nil {
-		// Strings always marshal successfully.
-		return `""`
+		// Strings always marshal successfully; keep the signature simple.
+		return ""
 	}
-	return string(b)
+	return base64.StdEncoding.EncodeToString(payload)
 }
 
 var (
