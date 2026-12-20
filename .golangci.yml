@@ -1,9 +1,10 @@
-linters-settings:
-  revive:
-    rules:
-      - name: exported
-        severity: warning
-        disabled: false
-      - name: if-return
-        severity: warning
-        disabled: false
+version: "2"
+
+linters:
+  settings:
+    revive:
+      rules:
+        - name: exported
+          severity: warning
+        - name: if-return
+          severity: warning

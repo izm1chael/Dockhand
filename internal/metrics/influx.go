@@ -1,20 +1,38 @@
 package metrics
 
 import (
-	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/dockhand/dockhand/internal/logging"
 )
 
-// StartInfluxPusher starts a background loop to push metrics to InfluxDB
+const (
+	// defaultInfluxInterval is used when the configured push interval is not
+	// positive, since time.NewTicker panics for such intervals.
+	defaultInfluxInterval = time.Minute
+	// maxInfluxErrorBody bounds how much of an error response body is read and
+	// included in the returned error/log entry.
+	maxInfluxErrorBody = 4 << 10
+)
+
+// StartInfluxPusher starts a background loop to push metrics to InfluxDB.
 func StartInfluxPusher(ctx context.Context, url, token, org, bucket string, interval time.Duration) {
 	if url == "" || bucket == "" {
 		return
+	}
+	if interval <= 0 {
+		logging.Get().Warn().
+			Dur("interval", interval).
+			Dur("default", defaultInfluxInterval).
+			Msg("invalid influxdb push interval; using default")
+		interval = defaultInfluxInterval
 	}
 	logging.Get().Info().Str("url", url).Dur("interval", interval).Msg("starting influxdb pusher")
 
@@ -22,34 +40,90 @@ func StartInfluxPusher(ctx context.Context, url, token, org, bucket string, inte
 	defer ticker.Stop()
 
 	client := &http.Client{Timeout: 5 * time.Second}
-	writeURL := fmt.Sprintf("%s/api/v2/write?org=%s&bucket=%s&precision=s", strings.TrimRight(url, "/"), org, bucket)
+	writeURL := influxWriteURL(url, org, bucket)
+	host := instanceHostname()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			pushToInflux(client, writeURL, token)
+			if err := pushToInflux(ctx, client, writeURL, token, host); err != nil {
+				logging.Get().Error().Err(err).Msg("influxdb push failed")
+			}
 		}
 	}
 }
 
-func pushToInflux(client *http.Client, url, token string) {
+// influxWriteURL builds the InfluxDB v2 write endpoint, encoding query values
+// so that org/bucket names containing spaces, '&', '#', or unicode are safe.
+func influxWriteURL(baseURL, org, bucket string) string {
+	q := url.Values{}
+	q.Set("org", org)
+	q.Set("bucket", bucket)
+	q.Set("precision", "s")
+	return strings.TrimRight(baseURL, "/") + "/api/v2/write?" + q.Encode()
+}
+
+// instanceHostname returns the hostname used to tag pushed points so that
+// multiple Dockhand instances can write to the same bucket without collisions.
+func instanceHostname() string {
+	host, err := os.Hostname()
+	if err != nil || host == "" {
+		return "unknown"
+	}
+	return host
+}
+
+// buildInfluxLine renders a StatsSnapshot as an InfluxDB line-protocol point.
+func buildInfluxLine(s StatsSnapshot, host string, now time.Time) string {
+	if host == "" {
+		host = "unknown"
+	}
+	fields := []string{
+		fmt.Sprintf("updates=%di", s.Updates),
+		fmt.Sprintf("updates_failed=%di", s.UpdatesFailed),
+		fmt.Sprintf("rollbacks=%di", s.Rollbacks),
+		fmt.Sprintf("cleanup_failed=%di", s.CleanupFailed),
+		fmt.Sprintf("patch_window_skips=%di", s.PatchWindowSkips),
+		fmt.Sprintf("image_pulls_success=%di", s.ImagePullsSuccess),
+		fmt.Sprintf("image_pulls_failure=%di", s.ImagePullsFailure),
+		fmt.Sprintf("last_run=%di", s.LastRun),
+		`last_run_human="` + escapeInfluxStringField(s.LastRunHuman) + `"`,
+	}
+	return fmt.Sprintf("dockhand,host=%s %s %d",
+		escapeInfluxTag(host), strings.Join(fields, ","), now.Unix())
+}
+
+// escapeInfluxTag escapes characters that are special in line-protocol tag
+// values.
+func escapeInfluxTag(v string) string {
+	return strings.NewReplacer(
+		`\`, `\\`,
+		`,`, `\,`,
+		` `, `\ `,
+		`=`, `\=`,
+	).Replace(v)
+}
+
+// escapeInfluxStringField escapes characters that are special in quoted
+// line-protocol string field values.
+func escapeInfluxStringField(v string) string {
+	return strings.NewReplacer(
+		`\`, `\\`,
+		`"`, `\"`,
+	).Replace(v)
+}
+
+// pushToInflux sends one point to InfluxDB. The request is bound to ctx so a
+// shutdown can cancel an in-flight push.
+func pushToInflux(ctx context.Context, client *http.Client, writeURL, token, host string) error {
 	s := GetSnapshot()
+	line := buildInfluxLine(s, host, time.Now())
 
-	// Influx Line Protocol:
-	// measurement,tag=value field=value timestamp
-	// Example: dockhand,host=server updates=10i,failures=0i 1678888888
-
-	lines := fmt.Sprintf(
-		"dockhand updates=%di,updates_failed=%di,rollbacks=%di,cleanup_failed=%di,last_run=%di %d",
-		s.Updates, s.UpdatesFailed, s.Rollbacks, s.CleanupFailed, s.LastRun, time.Now().Unix(),
-	)
-
-	req, err := http.NewRequest("POST", url, bytes.NewReader([]byte(lines)))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, writeURL, strings.NewReader(line))
 	if err != nil {
-		logging.Get().Error().Err(err).Msg("influxdb request creation failed")
-		return
+		return fmt.Errorf("influxdb request creation failed: %w", err)
 	}
 
 	req.Header.Set("Authorization", "Token "+token)
@@ -57,12 +131,23 @@ func pushToInflux(client *http.Client, url, token string) {
 
 	resp, err := client.Do(req)
 	if err != nil {
-		logging.Get().Error().Err(err).Msg("influxdb push failed")
-		return
+		return fmt.Errorf("influxdb push failed: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode >= 300 {
-		logging.Get().Warn().Int("status", resp.StatusCode).Msg("influxdb rejected metrics")
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxInfluxErrorBody+1))
+		if readErr != nil {
+			return fmt.Errorf("influxdb rejected metrics: status %d (reading body: %v)", resp.StatusCode, readErr)
+		}
+		if len(body) > maxInfluxErrorBody {
+			body = append(body[:maxInfluxErrorBody], []byte("...")...)
+		}
+		return fmt.Errorf("influxdb rejected metrics: status %d: %s",
+			resp.StatusCode, strings.TrimSpace(string(body)))
 	}
+
+	// Drain a bounded amount so the connection can be reused.
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxInfluxErrorBody))
+	return nil
 }

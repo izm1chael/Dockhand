@@ -40,8 +40,17 @@ func TestNotificationLevelFiltering(t *testing.T) {
 	d.notifier.SetCooldown(1 * time.Nanosecond)
 	d.notifier.Add(f)
 
+	// reloadLevel swaps in a copy of the current config with a new level.
+	reloadLevel := func(level string) {
+		next := *d.Config()
+		next.NotificationLevel = level
+		if err := d.Reload(&next); err != nil {
+			t.Fatalf("Reload(%q): %v", level, err)
+		}
+	}
+
 	// default (all)
-	d.cfg.NotificationLevel = "all"
+	reloadLevel("all")
 	d.notify(context.Background(), "success", "S", "ok")
 	// Ensure the tiny cooldown has time to expire on fast machines.
 	time.Sleep(1 * time.Millisecond)
@@ -57,8 +66,8 @@ func TestNotificationLevelFiltering(t *testing.T) {
 
 	// failure only
 	f.calls = nil
-	d.cfg.NotificationLevel = "failure"
-    d.notify(context.Background(), "success", "S", "ok")
+	reloadLevel("failure")
+	d.notify(context.Background(), "success", "S", "ok")
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 1*time.Second)
 	defer cancel2()
 	if err := d.notifier.Wait(ctx2); err != nil {
@@ -82,7 +91,7 @@ func TestNotificationLevelFiltering(t *testing.T) {
 
 	// none
 	f.calls = nil
-	d.cfg.NotificationLevel = "none"
+	reloadLevel("none")
 	d.notify(context.Background(), "failure", "F", "err")
 	ctx4, cancel4 := context.WithTimeout(context.Background(), 1*time.Second)
 	defer cancel4()

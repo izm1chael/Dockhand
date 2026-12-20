@@ -57,3 +57,35 @@ func checkStaleWhenRecorded(t *testing.T, d *Daemon, list []docker.Container) {
 		t.Fatalf("expected orig 'app', got %s", entries[0].orig)
 	}
 }
+
+func TestFindStaleEntriesWithReplacement(t *testing.T) {
+	t.Setenv("DOCKHAND_STATE_DIR", t.TempDir())
+	if err := state.AddRenameRecord(state.RenameRecord{ContainerID: "a", TmpName: "app-old-123", OrigName: "app", Timestamp: time.Now()}); err != nil {
+		t.Fatalf("failed to setup state: %v", err)
+	}
+	list := []docker.Container{
+		{ID: "a", Names: []string{"/app-old-123"}},
+		{ID: "b", Names: []string{"/app"}},
+	}
+	d := &Daemon{}
+	entries := d.findStaleEntries(list, d.buildExistingNames(list))
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 stale entry next to its replacement, got %d", len(entries))
+	}
+	if !entries[0].replacementExists {
+		t.Fatalf("expected replacementExists to be true, got %+v", entries[0])
+	}
+}
+
+func TestFindStaleEntriesDeduplicatesMultiNamedContainer(t *testing.T) {
+	t.Setenv("DOCKHAND_STATE_DIR", t.TempDir())
+	if err := state.AddRenameRecord(state.RenameRecord{ContainerID: "a", TmpName: "app-old-123", OrigName: "app", Timestamp: time.Now()}); err != nil {
+		t.Fatalf("failed to setup state: %v", err)
+	}
+	list := []docker.Container{{ID: "a", Names: []string{"/app-old-123", "/alias-old-456"}}}
+	d := &Daemon{}
+	entries := d.findStaleEntries(list, d.buildExistingNames(list))
+	if len(entries) != 1 {
+		t.Fatalf("expected one entry per container, got %d", len(entries))
+	}
+}

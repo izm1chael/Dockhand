@@ -15,11 +15,30 @@ type RenameRecord struct {
 	TmpName     string    `json:"tmp_name"`
 	OrigName    string    `json:"orig_name"`
 	Timestamp   time.Time `json:"timestamp"`
+	// Retained marks the renamed container as a rollback point kept by the
+	// rollback retention policy. Recovery must leave such containers alone.
+	Retained bool `json:"retained,omitempty"`
 }
 
 var mu sync.Mutex
 
 const stateFileName = "dockhand_state.json"
+
+// writableDir reports whether dir exists (or can be created) and accepts
+// writes by the current process.
+func writableDir(dir string) bool {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return false
+	}
+	f, err := os.CreateTemp(dir, ".dockhand-write-probe-*")
+	if err != nil {
+		return false
+	}
+	name := f.Name()
+	_ = f.Close()
+	_ = os.Remove(name)
+	return true
+}
 
 func stateFilePath() string {
 	if dir := os.Getenv("DOCKHAND_STATE_DIR"); dir != "" {
@@ -41,16 +60,23 @@ func stateFilePath() string {
 	}
 	// Prefer a persistent location under /var/lib/dockhand when possible; fall back to the current working dir
 	// to avoid relying on ephemeral temp directories that may be cleared on reboot.
+	// Note: MkdirAll succeeds when the directory already exists even if it is
+	// not writable, so probe with an actual write before choosing it.
 	defaultDir := "/var/lib/dockhand"
-	// Try to create default directory with restrictive permissions; if not possible, fall back to cwd
-	if err := os.MkdirAll(defaultDir, 0o700); err == nil {
+	if writableDir(defaultDir) {
 		return filepath.Join(defaultDir, stateFileName)
 	}
-	if wd, err := os.Getwd(); err == nil {
+	if wd, err := os.Getwd(); err == nil && writableDir(wd) {
 		return filepath.Join(wd, stateFileName)
 	}
 	// Last resort: use temp dir
 	return filepath.Join(os.TempDir(), stateFileName)
+}
+
+// Dir returns the directory holding Dockhand state, resolved the same way as
+// the state file. Other state files (history, rollback journal) live there too.
+func Dir() string {
+	return filepath.Dir(stateFilePath())
 }
 
 // loadAll reads state file WITHOUT acquiring the package mutex. Caller must hold the lock if concurrent access is possible.
@@ -79,6 +105,10 @@ func loadAllUnlocked() (map[string]RenameRecord, error) {
 	if err := json.Unmarshal(data, &out); err != nil {
 		return nil, fmt.Errorf("unmarshal state: %w", err)
 	}
+	if out == nil {
+		// A JSON "null" document unmarshals into a nil map without error.
+		out = make(map[string]RenameRecord)
+	}
 	return out, nil
 }
 
@@ -102,11 +132,45 @@ func saveAllUnlocked(m map[string]RenameRecord) error {
 		return fmt.Errorf("marshal state: %w", err)
 	}
 	// Ensure directory exists with restrictive permissions
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("mkdir state dir: %w", err)
 	}
-	if err := os.WriteFile(p, b, 0o640); err != nil {
-		return fmt.Errorf("write state file: %w", err)
+
+	// Write atomically: a crash mid-write must never truncate the previous
+	// state, otherwise recovery records are lost exactly when they matter.
+	tmp, err := os.CreateTemp(dir, stateFileName+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("create temp state file: %w", err)
+	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+
+	if _, err := tmp.Write(b); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp state file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp state file: %w", err)
+	}
+	if err := tmp.Chmod(0o640); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temp state file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp state file: %w", err)
+	}
+	if err := os.Rename(tmpName, p); err != nil {
+		return fmt.Errorf("replace state file: %w", err)
+	}
+	// #nosec G304 -- dir is the already-validated state directory
+	if root, err := os.OpenRoot(dir); err == nil {
+		if d, err := root.Open("."); err == nil {
+			_ = d.Sync()
+			_ = d.Close()
+		}
+		_ = root.Close()
 	}
 	return nil
 }
@@ -162,6 +226,47 @@ func GetRenameRecordByTmpName(tmp string) (RenameRecord, bool, error) {
 	}
 	r, ok := m[tmp]
 	return r, ok, nil
+}
+
+// GetRenameRecordByContainerID returns the first rename record for containerID.
+func GetRenameRecordByContainerID(containerID string) (RenameRecord, bool, error) {
+	mu.Lock()
+	defer mu.Unlock()
+	m, err := loadAllUnlocked()
+	if err != nil {
+		return RenameRecord{}, false, err
+	}
+	for _, r := range m {
+		if r.ContainerID == containerID {
+			return r, true, nil
+		}
+	}
+	return RenameRecord{}, false, nil
+}
+
+// SetRenameRecordRetainedByContainerID marks (or unmarks) every rename record
+// for containerID as a retained rollback point. It is idempotent and does
+// nothing when no record exists.
+func SetRenameRecordRetainedByContainerID(containerID string, retained bool) error {
+	mu.Lock()
+	defer mu.Unlock()
+	m, err := loadAllUnlocked()
+	if err != nil {
+		return err
+	}
+	changed := false
+	for k, v := range m {
+		if v.ContainerID != containerID || v.Retained == retained {
+			continue
+		}
+		v.Retained = retained
+		m[k] = v
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	return saveAllUnlocked(m)
 }
 
 // GetAllRenameRecords returns all persisted rename records

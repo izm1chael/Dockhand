@@ -6,6 +6,8 @@ project_name: dockhand
 builds:
   - env:
       - CGO_ENABLED=0
+    ldflags:
+      - -s -w -X main.Version={{.Version}}
     goos:
       - linux
       - windows
@@ -13,6 +15,9 @@ builds:
     goarch:
       - amd64
       - arm64
+      - arm
+    goarm:
+      - "7"
     binary: dockhand
     main: ./cmd/dockhand
 
@@ -30,6 +35,9 @@ archives:
 
 checksum:
   name_template: checksums.txt
+
+sboms:
+  - artifacts: archive
 
 snapshot:
   version_template: "{{ .Tag }}-next"

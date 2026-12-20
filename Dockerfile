@@ -4,7 +4,8 @@
 # You can override the image at build time with a digest, e.g.:
 #   docker build --build-arg GOLANG_IMAGE=golang@sha256:<digest> .
 # Default uses the tag for local convenience; replace with a digest for CI.
-ARG GOLANG_IMAGE=golang@sha256:ac09a5f469f307e5da71e766b0bd59c9c49ea460a528cc3e6686513d64a6f1fb
+ARG GOLANG_IMAGE=golang@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa
+# checkov:skip=CKV_DOCKER_7: builder image is pinned by digest, not a floating tag
 FROM ${GOLANG_IMAGE} AS builder
 
 # Install git and SSL certs (Safety first for go mod download)
@@ -25,7 +26,8 @@ RUN go mod download
 # Build the binary
 COPY . .
 # -ldflags="-s -w" strips debug symbols to reduce binary size
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o dockhand ./cmd/dockhand \
+ARG VERSION=dev
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w -X main.Version=${VERSION}" -o dockhand ./cmd/dockhand \
 	&& mkdir -p /state-dir
 
 # Prepare the state directory in the builder stage
@@ -47,11 +49,13 @@ COPY --from=builder --chown=nonroot:nonroot /state-dir /var/lib/dockhand
 # Set the environment variable to use this directory
 ENV DOCKHAND_STATE_DIR=/var/lib/dockhand
 
-# Drop root privileges completely
-USER nonroot:nonroot
+# Drop root privileges completely (distroless "nonroot" is uid/gid 65532;
+# numeric IDs are resolvable even without /etc/passwd on the host).
+USER 65532:65532
 
-# Add a HEALTHCHECK instruction to satisfy automated scanners (Trunk)
-# Use NONE since distroless images may not include a shell or extra utilities.
-HEALTHCHECK NONE
+# Health check: the binary checks the metrics endpoint when enabled, or the
+# state directory otherwise (distroless has no shell, so exec form is required).
+HEALTHCHECK --interval=60s --timeout=5s --start-period=30s --retries=3 \
+	CMD ["/app/dockhand", "--healthcheck"]
 
 ENTRYPOINT ["/app/dockhand"]

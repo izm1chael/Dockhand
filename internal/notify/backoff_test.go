@@ -41,7 +41,9 @@ func runBackoffJitterTest(t *testing.T) {
 	ctl := &controlled{}
 	m.Add(ctl)
 	m.SetCooldown(0)
+	oldMax := notifierMaxRetries
 	notifierMaxRetries = 3
+	t.Cleanup(func() { notifierMaxRetries = oldMax })
 	m.Send(context.Background(), "T", "M")
 	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
 	defer cancel()

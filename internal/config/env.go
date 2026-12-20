@@ -6,9 +6,24 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/dockhand/dockhand/internal/registryauth"
 )
 
 const invalidEnvFmt = "invalid %s: %w"
+
+// EnvironMap converts environment entries in "KEY=value" form (as returned by
+// os.Environ) into a map. When a key occurs more than once the last value wins,
+// matching how the process environment is consumed.
+func EnvironMap(environ []string) map[string]string {
+	m := make(map[string]string, len(environ))
+	for _, kv := range environ {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			m[k] = v
+		}
+	}
+	return m
+}
 
 // ApplyEnvOverrides reads configuration values from environment variables and
 // overrides fields in the provided Config. Returns an error if parsing fails.
@@ -16,7 +31,12 @@ const invalidEnvFmt = "invalid %s: %w"
 // Environment variables supported:
 // - DOCKHAND_POLL_INTERVAL (duration, e.g. "10m")
 // - DOCKHAND_PATCH_WINDOW (string, e.g. "00:00-02:00")
+// - DOCKHAND_PATCH_WINDOW_TIMEZONE (IANA name, e.g. "Europe/Berlin")
+// - DOCKHAND_SCHEDULE_CRON (five-field cron, e.g. "0 3 * * *")
+// - DOCKHAND_QUIET_HOURS (string, e.g. "22:00-07:00")
+// - DOCKHAND_QUIET_HOURS_TIMEZONE (IANA name, e.g. "Europe/Berlin")
 // - DOCKHAND_MANAGE_LATEST_ONLY (bool, e.g. "true")
+// - DOCKHAND_MANAGE_COMPOSE (bool, e.g. "false")
 // - DOCKHAND_OPT_OUT (bool, e.g. "true")
 // - DOCKHAND_METRICS_ENABLED (bool, "true"/"false")
 // - DOCKHAND_METRICS_PORT (int, e.g. 9090)
@@ -25,6 +45,14 @@ const invalidEnvFmt = "invalid %s: %w"
 // - DOCKHAND_INFLUX_ORG (string)
 // - DOCKHAND_INFLUX_BUCKET (string)
 // - DOCKHAND_INFLUX_INTERVAL (duration, e.g. "1m")
+// - DOCKHAND_VERIFY_SIGNATURES (bool, e.g. "true")
+// - DOCKHAND_COSIGN_IDENTITY (string, keyless certificate identity)
+// - DOCKHAND_COSIGN_ISSUER (string, keyless OIDC issuer)
+// - DOCKHAND_COSIGN_PUBLIC_KEY (path to a PEM public key)
+// - DOCKHAND_VERIFY_TIMEOUT (duration bounding container and signature verification)
+// - DOCKHAND_SELF_UPDATE ("auto" or "off")
+// - DOCKHAND_ROLLBACK_RETENTION ("none" or "keep-last:3,age:168h")
+// - DOCKHAND_IMAGE_CLEANUP ("old", "none", "keep-last:N" or "age:DURATION")
 func ApplyEnvOverrides(cfg *Config) error {
 	// Basic fields and booleans
 	if err := applyBasicEnv(cfg); err != nil {
@@ -51,8 +79,24 @@ func ApplyEnvOverrides(cfg *Config) error {
 		return err
 	}
 
+	// Image signature verification
+	if err := applyImageVerifyEnv(cfg); err != nil {
+		return err
+	}
+
 	// Misc (dry-run, registry, gotify, pushover, notification level)
 	return applyMiscEnv(cfg)
+}
+
+// applyImageVerifyEnv handles cosign image signature verification settings.
+func applyImageVerifyEnv(cfg *Config) error {
+	if err := setBoolEnv("DOCKHAND_VERIFY_SIGNATURES", func(b bool) { cfg.VerifySignatures = b }); err != nil {
+		return err
+	}
+	setStringEnv("DOCKHAND_COSIGN_IDENTITY", func(s string) { cfg.CosignIdentity = s })
+	setStringEnv("DOCKHAND_COSIGN_ISSUER", func(s string) { cfg.CosignIssuer = s })
+	setStringEnv("DOCKHAND_COSIGN_PUBLIC_KEY", func(s string) { cfg.CosignPublicKey = s })
+	return setDurationEnv("DOCKHAND_VERIFY_TIMEOUT", func(d time.Duration) { cfg.VerifyTimeout = d })
 }
 
 // applyBasicEnv consolidates basic fields and boolean env parsing
@@ -61,8 +105,15 @@ func applyBasicEnv(cfg *Config) error {
 		return err
 	}
 	setStringEnv("DOCKHAND_PATCH_WINDOW", func(s string) { cfg.PatchWindow = s })
+	setStringEnv("DOCKHAND_PATCH_WINDOW_TIMEZONE", func(s string) { cfg.PatchWindowTimezone = s })
+	setStringEnv("DOCKHAND_SCHEDULE_CRON", func(s string) { cfg.ScheduleCron = s })
+	setStringEnv("DOCKHAND_QUIET_HOURS", func(s string) { cfg.QuietHours = s })
+	setStringEnv("DOCKHAND_QUIET_HOURS_TIMEZONE", func(s string) { cfg.QuietHoursTimezone = s })
 
 	if err := setBoolEnv("DOCKHAND_MANAGE_LATEST_ONLY", func(b bool) { cfg.ManageLatestOnly = b }); err != nil {
+		return err
+	}
+	if err := setBoolEnv("DOCKHAND_MANAGE_COMPOSE", func(b bool) { cfg.ManageCompose = b }); err != nil {
 		return err
 	}
 	if err := setBoolEnv("DOCKHAND_OPT_OUT", func(b bool) { cfg.OptOut = b }); err != nil {
@@ -72,11 +123,7 @@ func applyBasicEnv(cfg *Config) error {
 		return err
 	}
 	if v := os.Getenv("DOCKHAND_DOCKER_HOSTS"); v != "" {
-		parts := strings.Split(v, ",")
-		for i := range parts {
-			parts[i] = strings.TrimSpace(parts[i])
-		}
-		cfg.DockerHosts = parts
+		cfg.DockerHosts = splitCSV(v)
 	}
 	return nil
 }
@@ -93,15 +140,14 @@ func applyMiscEnv(cfg *Config) error {
 }
 
 func applyDryRunAndRegistry(cfg *Config) error {
-	if v := os.Getenv("DOCKHAND_DRY_RUN"); v == "true" {
-		cfg.DryRun = true
+	if err := setBoolEnv("DOCKHAND_DRY_RUN", func(b bool) { cfg.DryRun = b }); err != nil {
+		return err
 	}
-	if v := os.Getenv("DOCKHAND_REGISTRY_USER"); v != "" {
-		cfg.RegistryUser = v
-	}
-	if v := os.Getenv("DOCKHAND_REGISTRY_PASS"); v != "" {
-		cfg.RegistryPass = v
-	}
+	setStringEnv("DOCKHAND_REGISTRY_USER", func(s string) { cfg.RegistryUser = s })
+	setStringEnv("DOCKHAND_REGISTRY_PASS", func(s string) { cfg.RegistryPass = s })
+	// Per-registry credentials (DOCKHAND_REGISTRY_AUTH_<HOST>); the legacy
+	// user/pass above stay the fallback for unmatched registries.
+	cfg.RegistryAuth = registryauth.Parse(EnvironMap(os.Environ())).Credentials
 	return nil
 }
 
@@ -123,6 +169,9 @@ func applyPushNotifications(cfg *Config) error {
 
 func applyRuntimeFlags(cfg *Config) error {
 	setStringEnv("DOCKHAND_NOTIFICATION_LEVEL", func(s string) { cfg.NotificationLevel = s })
+	setStringEnv("DOCKHAND_SELF_UPDATE", func(s string) { cfg.SelfUpdate = s })
+	setStringEnv("DOCKHAND_ROLLBACK_RETENTION", func(s string) { cfg.RollbackRetention = s })
+	setStringEnv("DOCKHAND_IMAGE_CLEANUP", func(s string) { cfg.ImageCleanup = s })
 	if err := setIntEnv("DOCKHAND_CIRCUIT_BREAKER_THRESHOLD", func(n int) { cfg.CircuitBreakerThreshold = n }); err != nil {
 		return err
 	}
@@ -134,9 +183,7 @@ func applyRuntimeFlags(cfg *Config) error {
 		return err
 	}
 	return setIntEnv("DOCKHAND_MAX_CONCURRENT_UPDATES", func(n int) {
-		if n > 0 {
-			cfg.MaxConcurrentUpdates = n
-		}
+		cfg.MaxConcurrentUpdates = n
 	})
 }
 
@@ -166,11 +213,25 @@ func applyNotificationEnv(cfg *Config) error {
 	return setDurationEnv("DOCKHAND_HOOK_TIMEOUT", func(d time.Duration) { cfg.HookTimeout = d })
 }
 
-// setStringEnv assigns an environment variable string to a setter if non-empty
+// setStringEnv assigns an environment variable string to a setter when the
+// variable is present (an explicitly empty value clears the setting).
 func setStringEnv(env string, setter func(string)) {
-	if v := os.Getenv(env); v != "" {
+	if v, ok := os.LookupEnv(env); ok {
 		setter(v)
 	}
+}
+
+// splitCSV splits a comma-separated value, trimming whitespace and dropping
+// empty entries (e.g. from a trailing comma).
+func splitCSV(v string) []string {
+	parts := strings.Split(v, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // setDurationEnv parses a duration env var and assigns it via setter if present
@@ -216,24 +277,15 @@ func applyEmailEnv(cfg *Config) error {
 		cfg.EmailPort = p
 	}
 	if v := os.Getenv("DOCKHAND_EMAIL_TO"); v != "" {
-		parts := strings.Split(v, ",")
-		for i := range parts {
-			parts[i] = strings.TrimSpace(parts[i])
-		}
-		cfg.EmailTo = parts
+		cfg.EmailTo = splitCSV(v)
 	}
 	return nil
 }
 
 // applyMetricsEnv consolidates metrics-related env parsing
 func applyMetricsEnv(cfg *Config) error {
-	if v := os.Getenv("DOCKHAND_METRICS_ENABLED"); v != "" {
-		switch strings.ToLower(v) {
-		case "true":
-			cfg.MetricsEnabled = true
-		case "false":
-			cfg.MetricsEnabled = false
-		}
+	if err := setBoolEnv("DOCKHAND_METRICS_ENABLED", func(b bool) { cfg.MetricsEnabled = b }); err != nil {
+		return err
 	}
 	if v := os.Getenv("DOCKHAND_METRICS_PORT"); v != "" {
 		p, err := strconv.Atoi(v)

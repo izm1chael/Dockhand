@@ -3,50 +3,60 @@ package docker
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
-	"github.com/docker/docker/api/types"
-	containertypes "github.com/docker/docker/api/types/container"
+	containertypes "github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/client"
 
 	"github.com/dockhand/dockhand/internal/logging"
 	"github.com/dockhand/dockhand/internal/metrics"
 	"github.com/dockhand/dockhand/internal/state"
 )
 
+// rollbackWithFreshContext runs a rollback on a context that is independent of
+// the (possibly expired) verification context.
+func (s *sdkClient) rollbackWithFreshContext(ctx context.Context, newID string, insp containertypes.InspectResponse, origName string) error {
+	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+	defer cancel()
+	return s.rollbackRestore(rollbackCtx, newID, insp, origName)
+}
+
 // rollbackOnInspectFailure handles inspect failures by cleaning up and returning an error
-func (s *sdkClient) rollbackOnInspectFailure(ctx context.Context, newID string, insp types.ContainerJSON, origName string, inspectErr error) error {
+func (s *sdkClient) rollbackOnInspectFailure(ctx context.Context, newID string, insp containertypes.InspectResponse, origName string, inspectErr error) error {
 	logging.Get().Error().Err(inspectErr).Str("new", newID).Msg("inspect new container failed; rolling back")
-	_ = s.cli.ContainerRemove(ctx, newID, containertypes.RemoveOptions{Force: true})
-	_ = s.cli.ContainerRename(ctx, insp.ID, origName)
-	_ = s.cli.ContainerStart(ctx, insp.ID, containertypes.StartOptions{})
-	metrics.IncRollback()
+	rbErr := s.rollbackWithFreshContext(ctx, newID, insp, origName)
+	if rbErr != nil {
+		return fmt.Errorf("inspect new container: %w (rollback: %v)", inspectErr, rbErr)
+	}
 	return fmt.Errorf("inspect new container: %w", inspectErr)
 }
 
 // runHealthcheckExec runs an exec-based healthcheck inside the new container and performs rollback on failure
-func (s *sdkClient) runHealthcheckExec(ctx context.Context, newID string, cmd []string, deadline time.Time, insp types.ContainerJSON, origName string, interval time.Duration) error {
-	execResp, err := s.cli.ContainerExecCreate(ctx, newID, containertypes.ExecOptions{Cmd: cmd})
+func (s *sdkClient) runHealthcheckExec(ctx context.Context, newID string, cmd []string, deadline time.Time, insp containertypes.InspectResponse, origName string, interval time.Duration, retainOld bool) error {
+	execResp, err := s.cli.ExecCreate(ctx, newID, client.ExecCreateOptions{Cmd: cmd})
 	if err != nil {
 		logging.Get().Error().Err(err).Msg("exec create failed; rolling back")
-		return s.rollbackRestore(ctx, newID, insp, origName)
+		return s.rollbackWithFreshContext(ctx, newID, insp, origName)
 	}
 	logging.Get().Info().Str("exec", execResp.ID).Msg("starting exec")
-	_ = s.cli.ContainerExecStart(ctx, execResp.ID, containertypes.ExecStartOptions{})
+	if _, err := s.cli.ExecStart(ctx, execResp.ID, client.ExecStartOptions{}); err != nil {
+		logging.Get().Error().Err(err).Msg("exec start failed; rolling back")
+		return s.rollbackWithFreshContext(ctx, newID, insp, origName)
+	}
 
 	ok, err := s.waitForExecSuccess(ctx, execResp.ID, deadline, interval)
 	if err != nil {
 		logging.Get().Error().Err(err).Str("new", newID).Msg("exec healthcheck error; rolling back")
-		return s.rollbackRestore(ctx, newID, insp, origName)
+		return s.rollbackWithFreshContext(ctx, newID, insp, origName)
 	}
 	if ok {
 		logging.Get().Info().Str("new", newID).Msg("healthcheck exec succeeded")
-		if err := s.cli.ContainerRemove(ctx, insp.ID, containertypes.RemoveOptions{Force: true}); err != nil {
-			logging.Get().Warn().Err(err).Str("old", insp.ID).Msg("failed removing old container after healthcheck success")
-		}
-		return nil
+		// removeOldAndSuccess also clears the persisted rename record.
+		return s.removeOldAndSuccess(ctx, insp.ID, retainOld)
 	}
 	logging.Get().Warn().Str("new", newID).Msg("healthcheck did not succeed within timeout; rolling back")
-	return s.rollbackRestore(ctx, newID, insp, origName)
+	return s.rollbackWithFreshContext(ctx, newID, insp, origName)
 }
 
 // waitForExecSuccess polls exec inspect until success, failure or deadline.
@@ -55,14 +65,12 @@ func (s *sdkClient) waitForExecSuccess(ctx context.Context, execID string, deadl
 		if ctx.Err() != nil {
 			return false, fmt.Errorf("healthcheck canceled: %w", ctx.Err())
 		}
-		execInspect, err := s.cli.ContainerExecInspect(ctx, execID)
+		execInspect, err := s.cli.ExecInspect(ctx, execID, client.ExecInspectOptions{})
 		if err != nil {
 			logging.Get().Error().Err(err).Msg("exec inspect error")
 			return false, err
 		}
-		if execInspect.ExitCode == 0 {
-			return true, nil
-		}
+		// Running must be checked first: ExitCode is zero until the process exits.
 		if execInspect.Running {
 			select {
 			case <-ctx.Done():
@@ -71,18 +79,40 @@ func (s *sdkClient) waitForExecSuccess(ctx context.Context, execID string, deadl
 			}
 			continue
 		}
+		if execInspect.ExitCode == 0 {
+			return true, nil
+		}
 		logging.Get().Warn().Int("exit_code", execInspect.ExitCode).Msg("healthcheck exec failed")
 		return false, nil
 	}
 	return false, nil
 }
 
-// removeOldAndSuccess removes the old container and returns success
-func (s *sdkClient) removeOldAndSuccess(ctx context.Context, oldID string) error {
-	if err := s.cli.ContainerRemove(ctx, oldID, containertypes.RemoveOptions{Force: true}); err != nil {
-		// Removing the old container failed; log and treat as a non-fatal cleanup warning.
-		logging.Get().Warn().Err(err).Str("old", oldID).Msg("failed removing old container after update; marking cleanup as failed")
-		// Record cleanup failure for metrics and continue — the new container is assumed healthy.
+// removeOldAndSuccess removes the old container and returns success. Removal
+// failures are retried once; a persistent failure is logged at error level and
+// recorded in metrics, but does not fail the update because the replacement is
+// already healthy.
+//
+// When retain is set the old container is kept instead: it is already stopped
+// and renamed to its "-old-" name, so it only has to be marked as a retained
+// rollback point (recovery then leaves it alone). The rename record is kept so
+// a rollback can find the original name even if the journal is lost.
+func (s *sdkClient) removeOldAndSuccess(ctx context.Context, oldID string, retain bool) error {
+	if retain {
+		if err := state.SetRenameRecordRetainedByContainerID(oldID, true); err != nil {
+			logging.Get().Warn().Err(err).Str("old", oldID).Msg("failed to mark old container as retained; keeping it anyway")
+		}
+		logging.Get().Info().Str("old", oldID).Msg("retaining old container as rollback point")
+		return nil
+	}
+	removeOpts := client.ContainerRemoveOptions{Force: true}
+	_, err := s.cli.ContainerRemove(ctx, oldID, removeOpts)
+	if err != nil {
+		logging.Get().Error().Err(err).Str("old", oldID).Msg("failed removing old container; retrying once")
+		_, err = s.cli.ContainerRemove(ctx, oldID, removeOpts)
+	}
+	if err != nil {
+		logging.Get().Error().Err(err).Str("old", oldID).Msg("failed removing old container after retry; cleanup incomplete")
 		metrics.IncCleanupFailed()
 		return nil
 	}
@@ -94,19 +124,42 @@ func (s *sdkClient) removeOldAndSuccess(ctx context.Context, oldID string) error
 	return nil
 }
 
-// rollbackRestore performs rollback by removing new container and restoring the old
-func (s *sdkClient) rollbackRestore(ctx context.Context, newID string, insp types.ContainerJSON, origName string) error {
+// rollbackRestore performs rollback by removing the new container and
+// restoring the old one. Every step is checked: if the old container cannot be
+// renamed back it is NOT started (it would keep running under the temporary
+// name), and the returned error reports that the rollback was incomplete.
+func (s *sdkClient) rollbackRestore(ctx context.Context, newID string, insp containertypes.InspectResponse, origName string) error {
 	logging.Get().Warn().Str("new", newID).Msg("verification failed; removing new and restoring old")
-	_ = s.cli.ContainerRemove(ctx, newID, containertypes.RemoveOptions{Force: true})
-	if err := s.cli.ContainerRename(ctx, insp.ID, origName); err != nil {
-		logging.Get().Warn().Err(err).Str("container", insp.ID).Msg("failed to restore old name during rollback")
+	var problems []string
+
+	if _, err := s.cli.ContainerRemove(ctx, newID, client.ContainerRemoveOptions{Force: true}); err != nil {
+		logging.Get().Error().Err(err).Str("new", newID).Msg("failed removing new container during rollback")
+		problems = append(problems, fmt.Sprintf("remove new container %s: %v", newID, err))
+	}
+
+	renamed := false
+	if _, err := s.cli.ContainerRename(ctx, insp.ID, client.ContainerRenameOptions{NewName: origName}); err != nil {
+		logging.Get().Error().Err(err).Str("old", insp.ID).Msg("failed to restore old name during rollback")
+		problems = append(problems, fmt.Sprintf("restore old name %q: %v", origName, err))
 	} else {
-		// removal or restoration succeeded – ensure any persistent rename record is cleaned up
+		renamed = true
 		if err := state.RemoveRenameRecordByContainerID(insp.ID); err != nil {
 			logging.Get().Warn().Err(err).Str("container", insp.ID).Msg("failed to remove rename record during rollback")
 		}
 	}
-	_ = s.cli.ContainerStart(ctx, insp.ID, containertypes.StartOptions{})
+
+	if renamed {
+		if _, err := s.cli.ContainerStart(ctx, insp.ID, client.ContainerStartOptions{}); err != nil {
+			logging.Get().Error().Err(err).Str("old", insp.ID).Msg("failed starting old container during rollback")
+			problems = append(problems, fmt.Sprintf("restart old container %s: %v", insp.ID, err))
+		}
+	} else {
+		problems = append(problems, "old container was not restarted because restoring its name failed")
+	}
+
 	metrics.IncRollback()
+	if len(problems) > 0 {
+		return fmt.Errorf("new container failed verification and rollback was incomplete: %s", strings.Join(problems, "; "))
+	}
 	return fmt.Errorf("new container failed verification; rolled back to old container")
 }

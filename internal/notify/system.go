@@ -32,7 +32,10 @@ func (g *Gotify) Name() string { return "Gotify" }
 func (g *Gotify) Send(ctx context.Context, title, message string) error {
 	url := fmt.Sprintf("%s/message", strings.TrimRight(g.ServerURL, "/"))
 	payload := map[string]interface{}{"title": title, "message": message, "priority": 5, "extras": map[string]interface{}{"client::display": map[string]string{"contentType": "text/markdown"}}}
-	b, _ := json.Marshal(payload)
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
 	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(b))
 	if err != nil {
 		return err
@@ -44,9 +47,9 @@ func (g *Gotify) Send(ctx context.Context, title, message string) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 300 {
-		return fmt.Errorf("gotify returned %d", resp.StatusCode)
+		return &httpStatusError{code: resp.StatusCode}
 	}
 	return nil
 }
@@ -62,7 +65,8 @@ func (p *Pushover) Name() string { return "Pushover" }
 // Send posts a notification to Pushover using the configured user key and API token.
 func (p *Pushover) Send(ctx context.Context, title, message string) error {
 	url := pushoverAPIURL
-	payload := map[string]string{"token": p.APIToken, "user": p.UserKey, "title": title, "message": message, "html": "0"}
+	// Pushover expects "html" to be a numeric 0/1 flag, not a string.
+	payload := map[string]interface{}{"token": p.APIToken, "user": p.UserKey, "title": title, "message": message, "html": 0}
 	return postJSON(ctx, url, payload)
 }
 

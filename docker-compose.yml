@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   dockhand:
     build: .
@@ -52,6 +50,8 @@ services:
       # needs direct access to the host Docker daemon. WARNING: bind-mounting the socket grants
       # the container equivalent access to the host and can be used for privilege escalation.
       - /var/run/docker.sock:/var/run/docker.sock
+      # Persist rename/recovery state across container recreation.
+      - dockhand-state:/var/lib/dockhand
 
     # If you must mount the socket, reduce risk by:
     # - Running the container as a non-root user (`user: 1000`) where practical.
@@ -71,3 +71,6 @@ services:
     # ports:
     #   - "9090:9090"
 
+
+volumes:
+  dockhand-state:

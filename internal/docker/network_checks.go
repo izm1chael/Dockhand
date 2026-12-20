@@ -6,52 +6,98 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
-	"github.com/docker/docker/api/types"
+	containertypes "github.com/moby/moby/api/types/container"
+
 	"github.com/dockhand/dockhand/internal/logging"
 )
 
-// getContainerIP returns the preferred IP for a container, preferring the primary NetworkSettings
-// IPAddress and falling back to the first network endpoint IP if available.
-func (s *sdkClient) getContainerIP(st types.ContainerJSON) string {
+// getContainerIP returns a deterministic IP for a container. The container's
+// primary network is preferred; otherwise the first non-empty IP sorted by
+// network name is used. Host/container/none network modes have no container IP
+// of their own and return "".
+func (s *sdkClient) getContainerIP(st containertypes.InspectResponse) string {
 	if st.NetworkSettings == nil {
 		return ""
 	}
-	ip := st.NetworkSettings.IPAddress
-	if ip != "" {
-		return ip
+	mode := containerNetworkMode(st)
+	if sharedNetworkMode(mode) {
+		// host/container/none: there is no container-owned IP to dial.
+		return ""
 	}
-	if st.NetworkSettings.Networks != nil {
-		for _, n := range st.NetworkSettings.Networks {
-			if n.IPAddress != "" {
-				return n.IPAddress
+	networks := st.NetworkSettings.Networks
+	if len(networks) > 0 {
+		primary := mode
+		if ep, ok := networks[primary]; ok && ep != nil && ep.IPAddress.IsValid() {
+			return ep.IPAddress.String()
+		}
+		names := make([]string, 0, len(networks))
+		for name := range networks {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			if ep := networks[name]; ep != nil && ep.IPAddress.IsValid() {
+				return ep.IPAddress.String()
 			}
 		}
 	}
 	return ""
 }
 
+// containerNetworkMode returns the container's network mode (e.g. "bridge",
+// "host", "none", "container:<id>").
+func containerNetworkMode(st containertypes.InspectResponse) string {
+	if st.HostConfig == nil {
+		return ""
+	}
+	return string(st.HostConfig.NetworkMode)
+}
+
+// sharedNetworkMode reports whether the container has no network namespace of
+// its own, so an HTTP/TCP check against a container IP is meaningless.
+func sharedNetworkMode(mode string) bool {
+	return mode == "host" || mode == "none" || strings.HasPrefix(mode, "container:")
+}
+
 // runNetworkHealthcheck performs HTTP/TCP checks if configured via labels
-func (s *sdkClient) runNetworkHealthcheck(ctx context.Context, st types.ContainerJSON, deadline time.Time, interval time.Duration) error {
+func (s *sdkClient) runNetworkHealthcheck(ctx context.Context, st containertypes.InspectResponse, deadline time.Time, interval time.Duration) error {
+	var httpTarget, tcpTarget string
+	if st.Config != nil {
+		httpTarget = st.Config.Labels["dockhand.check.http"]
+		tcpTarget = st.Config.Labels["dockhand.check.tcp"]
+	}
+	if httpTarget == "" && tcpTarget == "" {
+		return nil
+	}
+
+	mode := containerNetworkMode(st)
+	if sharedNetworkMode(mode) {
+		logging.Get().
+			Info().
+			Str("network_mode", mode).
+			Msg("skipping HTTP/TCP healthcheck: container does not have its own network namespace")
+		return nil
+	}
+
 	ip := s.getContainerIP(st)
-	// Check for HTTP Label
-	if urlStr, ok := st.Config.Labels["dockhand.check.http"]; ok && urlStr != "" {
+	if httpTarget != "" {
 		if ip == "" {
 			return fmt.Errorf("http check requested but container has no IP address")
 		}
-		return s.pollNetwork(ctx, "http", urlStr, ip, deadline, interval)
+		if err := s.pollNetwork(ctx, "http", httpTarget, ip, deadline, interval); err != nil {
+			return err
+		}
 	}
-
-	// Check for TCP Label
-	if addrStr, ok := st.Config.Labels["dockhand.check.tcp"]; ok && addrStr != "" {
+	if tcpTarget != "" {
 		if ip == "" {
 			return fmt.Errorf("tcp check requested but container has no IP address")
 		}
-		return s.pollNetwork(ctx, "tcp", addrStr, ip, deadline, interval)
+		return s.pollNetwork(ctx, "tcp", tcpTarget, ip, deadline, interval)
 	}
-
 	return nil
 }
 
@@ -73,14 +119,18 @@ func (s *sdkClient) pollNetwork(ctx context.Context, mode, target, ip string, de
 
 	// Loop until deadline
 	for time.Now().Before(deadline) {
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		if err := checkFunc(); err == nil {
 			logging.Get().Info().Str("mode", mode).Msg("network healthcheck succeeded")
 			return nil
 		}
-		time.Sleep(interval)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(interval):
+		}
 	}
 	return fmt.Errorf("%s check timed out", mode)
 }
@@ -91,7 +141,10 @@ func (s *sdkClient) buildTCPCheck(ctx context.Context, target, ip string) (func(
 	if !strings.Contains(target, ":") {
 		address = net.JoinHostPort(ip, target)
 	} else {
-		_, port, _ := net.SplitHostPort(target)
+		_, port, err := net.SplitHostPort(target)
+		if err != nil {
+			return nil, fmt.Errorf("invalid tcp target %q: %w", target, err)
+		}
 		address = net.JoinHostPort(ip, port)
 	}
 	check := func() error {
@@ -100,37 +153,63 @@ func (s *sdkClient) buildTCPCheck(ctx context.Context, target, ip string) (func(
 		if err != nil {
 			return err
 		}
-		conn.Close()
+		_ = conn.Close()
 		return nil
 	}
 	return check, nil
 }
 
-// buildHTTPCheck constructs an HTTP check function that rewrites the host to the container IP
-func (s *sdkClient) buildHTTPCheck(ctx context.Context, target, ip string) (func() error, error) {
+// httpCheckTarget validates an HTTP(S) target and returns the URL to request
+// (host preserved for the Host header and TLS SNI) plus the address to dial
+// (the container IP with the port implied by the URL scheme when omitted).
+func httpCheckTarget(target, ip string) (*url.URL, string, error) {
 	u, err := url.Parse(target)
 	if err != nil {
-		return nil, fmt.Errorf("invalid url: %w", err)
+		return nil, "", fmt.Errorf("invalid url %q: %w", target, err)
 	}
-	_, port, _ := net.SplitHostPort(u.Host)
+	if u.Scheme == "" || u.Host == "" {
+		return nil, "", fmt.Errorf("invalid url %q: scheme and host are required", target)
+	}
+	port := u.Port()
 	if port == "" {
-		if strings.Contains(u.Host, ":") {
-			_, port, _ = net.SplitHostPort(u.Host)
-		} else {
+		switch strings.ToLower(u.Scheme) {
+		case "http":
 			port = "80"
+		case "https":
+			port = "443"
+		default:
+			return nil, "", fmt.Errorf("unsupported url scheme %q", u.Scheme)
 		}
 	}
-	u.Host = net.JoinHostPort(ip, port)
+	return u, net.JoinHostPort(ip, port), nil
+}
+
+// buildHTTPCheck constructs an HTTP check that keeps the original host in the
+// URL (so the Host header and TLS SNI stay correct) but dials the container IP.
+func (s *sdkClient) buildHTTPCheck(ctx context.Context, target, ip string) (func() error, error) {
+	u, dialAddr, err := httpCheckTarget(target, ip)
+	if err != nil {
+		return nil, err
+	}
 	finalURL := u.String()
+	dialer := &net.Dialer{Timeout: 1 * time.Second}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, network, dialAddr)
+		},
+	}
+	client := &http.Client{Transport: transport, Timeout: 1 * time.Second}
 
 	check := func() error {
-		client := http.Client{Timeout: 1 * time.Second}
-		req, _ := http.NewRequestWithContext(ctx, "GET", finalURL, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, finalURL, nil)
+		if err != nil {
+			return fmt.Errorf("build http request: %w", err)
+		}
 		resp, err := client.Do(req)
 		if err != nil {
 			return err
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		if resp.StatusCode >= 200 && resp.StatusCode < 400 {
 			return nil
 		}

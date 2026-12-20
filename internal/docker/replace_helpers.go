@@ -5,52 +5,38 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/docker/docker/api/types"
-	containertypes "github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/network"
-
-	"github.com/dockhand/dockhand/internal/logging"
+	"github.com/moby/moby/client"
 )
 
-// waitForStop polls the container until it is no longer running or context cancels.
+// waitForStop polls the container until it is no longer running or context
+// cancels. If the container is still running after all retries it returns an
+// error: proceeding would race the old container for ports, names and volumes.
 func (s *sdkClient) waitForStop(ctx context.Context, targetID string) error {
 	for i := 0; i < waitForStopRetries; i++ {
 		if ctx.Err() != nil {
 			return fmt.Errorf("context canceled while waiting for target to stop: %w", ctx.Err())
 		}
-		st, err := s.cli.ContainerInspect(ctx, targetID)
+		st, err := s.cli.ContainerInspect(ctx, targetID, client.ContainerInspectOptions{})
 		if err != nil {
 			// If inspect fails (container missing), assume stopped and continue
-			break
+			return nil
 		}
-		if st.State == nil || !st.State.Running {
-			break
+		if st.Container.State == nil || !st.Container.State.Running {
+			return nil
 		}
-		time.Sleep(waitForStopInterval)
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("context canceled while waiting for target to stop: %w", ctx.Err())
+		case <-time.After(waitForStopInterval):
+		}
 	}
-	return nil
-}
-
-// createAndStartReplacement creates and starts the replacement container using original config.
-func (s *sdkClient) createAndStartReplacement(ctx context.Context, insp types.ContainerJSON, newImage, origName string) error {
-	newCfg := insp.Config
-	if newCfg == nil {
-		newCfg = &containertypes.Config{}
-	}
-	newCfg.Image = newImage
-	hostCfg := insp.HostConfig
-	var netCfg *network.NetworkingConfig
-	if insp.NetworkSettings != nil && insp.NetworkSettings.Networks != nil {
-		netCfg = &network.NetworkingConfig{EndpointsConfig: insp.NetworkSettings.Networks}
-	}
-
-	resp, err := s.cli.ContainerCreate(ctx, newCfg, hostCfg, netCfg, nil, origName)
+	// One last look: the container may have stopped while the last interval ran.
+	st, err := s.cli.ContainerInspect(ctx, targetID, client.ContainerInspectOptions{})
 	if err != nil {
-		return fmt.Errorf("create replaced container: %w", err)
+		return nil
 	}
-	if err := s.cli.ContainerStart(ctx, resp.ID, containertypes.StartOptions{}); err != nil {
-		return fmt.Errorf("start replaced container: %w", err)
+	if st.Container.State == nil || !st.Container.State.Running {
+		return nil
 	}
-	logging.Get().Info().Str("new", resp.ID).Str("orig_name", origName).Msg("replacement started")
-	return nil
+	return fmt.Errorf("container %s is still running after %d checks; aborting instead of replacing it", targetID, waitForStopRetries)
 }

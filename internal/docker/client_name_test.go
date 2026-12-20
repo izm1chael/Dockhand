@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	containertypes "github.com/docker/docker/api/types/container"
+	"github.com/moby/moby/client"
 )
 
 const (
@@ -82,6 +82,7 @@ func validateNonFallback(t *testing.T, s, input string, info struct {
 }
 
 func TestRecreateSanitizesOriginalName(t *testing.T) {
+	isolateState(t)
 	// Make a fake that reports a bad original name
 	fake := makeFakeForRecreate()
 	s := &sdkClient{cli: fake, sanitizeNames: true}
@@ -105,7 +106,7 @@ func TestRecreateSanitizesOriginalName(t *testing.T) {
 
 func makeFakeForRecreate() *fakeDockerAPI {
 	return &fakeDockerAPI{
-		execInspects: map[string]containertypes.ExecInspect{
+		execInspects: map[string]client.ExecInspectResult{
 			"exec1": {ExitCode: okExitCode, Running: false},
 		},
 		inspectNames: map[string]string{

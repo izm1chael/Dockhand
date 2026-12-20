@@ -1,6 +1,11 @@
 package metrics
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -50,8 +55,39 @@ func TestMetricsCounters(t *testing.T) {
 	if s2.LastRun != 123456789 {
 		t.Fatalf("expected last run timestamp 123456789, got %d", s2.LastRun)
 	}
-	if s2.LastRunHuman == "" {
-		t.Fatal("expected non-empty LastRunHuman")
+	wantHuman := time.Unix(123456789, 0).UTC().Format(time.RFC3339)
+	if s2.LastRunHuman != wantHuman {
+		t.Fatalf("expected LastRunHuman %q, got %q", wantHuman, s2.LastRunHuman)
+	}
+}
+
+func TestFormatLastRun(t *testing.T) {
+	for _, ts := range []int64{0, -1} {
+		if got := formatLastRun(ts); got != "never" {
+			t.Errorf("formatLastRun(%d) = %q, want %q", ts, got, "never")
+		}
+	}
+
+	const ts int64 = 123456789
+	want := "1973-11-29T21:33:09Z"
+	if got := formatLastRun(ts); got != want {
+		t.Fatalf("formatLastRun(%d) = %q, want %q", ts, got, want)
+	}
+	if !strings.HasSuffix(formatLastRun(ts), "Z") {
+		t.Fatalf("expected UTC timestamp, got %q", formatLastRun(ts))
+	}
+}
+
+func TestGetSnapshotLastRunHumanNever(t *testing.T) {
+	prev := atomic.SwapInt64(&lastRun, 0)
+	t.Cleanup(func() { atomic.StoreInt64(&lastRun, prev) })
+
+	s := GetSnapshot()
+	if s.LastRun != 0 {
+		t.Fatalf("expected zero LastRun, got %d", s.LastRun)
+	}
+	if s.LastRunHuman != "never" {
+		t.Fatalf("expected LastRunHuman %q, got %q", "never", s.LastRunHuman)
 	}
 }
 
@@ -73,5 +109,44 @@ func TestJSONHandler(t *testing.T) {
 	handler := JSONHandler()
 	if handler == nil {
 		t.Fatal("JSONHandler returned nil")
+	}
+
+	t.Run("GET", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/status", nil))
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+		}
+		if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+			t.Fatalf("Content-Type = %q, want application/json", ct)
+		}
+		var snap StatsSnapshot
+		if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil {
+			t.Fatalf("response is not a StatsSnapshot: %v", err)
+		}
+	})
+
+	t.Run("HEAD", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodHead, "/status", nil))
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+		}
+	})
+
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
+		t.Run(method, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequest(method, "/status", nil))
+
+			if rec.Code != http.StatusMethodNotAllowed {
+				t.Fatalf("status = %d, want %d", rec.Code, http.StatusMethodNotAllowed)
+			}
+			if allow := rec.Header().Get("Allow"); allow != "GET, HEAD" {
+				t.Fatalf("Allow = %q, want %q", allow, "GET, HEAD")
+			}
+		})
 	}
 }

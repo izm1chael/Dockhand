@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/smtp"
+	"strings"
 	"testing"
 	"time"
 )
@@ -54,7 +55,7 @@ const (
 
 func TestGenericSend(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		defer r.Body.Close()
+		defer func() { _ = r.Body.Close() }()
 		var payload map[string]string
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 			t.Fatalf(invalidPayloadMsg, err)
@@ -99,12 +100,16 @@ func TestGotifySend(t *testing.T) {
 
 func TestPushoverSend(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var payload map[string]string
+		var payload map[string]interface{}
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 			t.Fatalf(invalidPayloadMsg, err)
 		}
 		if payload["token"] == "" || payload["user"] == "" {
 			t.Fatalf(unexpectedPayloadMsg, payload)
+		}
+		htmlFlag, ok := payload["html"].(float64)
+		if !ok || htmlFlag != 0 {
+			t.Fatalf("expected numeric html flag 0, got %v (%T)", payload["html"], payload["html"])
 		}
 		w.WriteHeader(200)
 	}))
@@ -239,11 +244,13 @@ func TestEmailSend(t *testing.T) {
 	var sentAddr string
 	var sentFrom string
 	var sentTo []string
+	var sentMsg []byte
 	old := sendMailHook
 	sendMailHook = func(addr string, a smtp.Auth, from string, to []string, msg []byte) error {
 		sentAddr = addr
 		sentFrom = from
 		sentTo = to
+		sentMsg = msg
 		return nil
 	}
 	defer func() { sendMailHook = old }()
@@ -254,5 +261,19 @@ func TestEmailSend(t *testing.T) {
 	}
 	if sentAddr != "mail.test:25" || sentFrom != "u" || len(sentTo) != 1 {
 		t.Fatalf("unexpected send args: %v %v %v", sentAddr, sentFrom, sentTo)
+	}
+	msg := string(sentMsg)
+	for _, want := range []string{
+		"From: u\r\n",
+		"To: a@b\r\n",
+		"Subject: [Dockhand] T\r\n",
+		"Date: ",
+		"MIME-Version: 1.0\r\n",
+		"Content-Type: text/plain; charset=utf-8\r\n",
+		"\r\n\r\nM",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("expected message to contain %q, got %q", want, msg)
+		}
 	}
 }

@@ -11,7 +11,7 @@ Getting started (developer)
 
 Prerequisites
 
-- Go 1.25+
+- Go 1.27+
 - Docker (to test end-to-end)
 
 Build
@@ -36,6 +36,25 @@ Run
 make docker-build
 ```
 
+Testing
+
+```bash
+make test               # unit tests
+go test -race ./...     # race detector (required for PRs)
+go vet ./...            # static checks
+golangci-lint run       # linter (config in .golangci.yml)
+
+# fuzz the parsers for a while
+go test ./internal/semver -run '^$' -fuzz FuzzParseTagVersion -fuzztime 30s
+go test ./internal/config -run '^$' -fuzz FuzzIsWithinPatchWindow -fuzztime 30s
+
+# real-Docker integration tests
+RUN_DOCKER_INTEGRATION=1 go test ./integration -v -timeout 20m
+
+# run the GitHub Actions workflows locally (requires act + Docker)
+act -j test
+```
+
 Configuration
 
 Dockhand supports a YAML configuration file. Example `dockhand.yaml` (expanded):
@@ -43,11 +62,23 @@ Dockhand supports a YAML configuration file. Example `dockhand.yaml` (expanded):
 ```yaml
 poll_interval: 10m
 patch_window: ""
+patch_window_timezone: ""   # e.g. "Europe/Berlin" (empty = local time)
+schedule_cron: ""           # optional 5-field cron, e.g. "0 3 * * *"
+quiet_hours: ""             # e.g. "22:00-07:00" (suppresses non-failure notifications)
+quiet_hours_timezone: ""
 manage_latest_only: true
+manage_compose: true
+self_update: auto          # auto | off
 opt_out: true
 notification_level: "all"
-verify_timeout: 10s
+verify_timeout: 60s
 verify_interval: 500ms
+# Image signature verification (opt-in). Needs cosign_public_key, or
+# cosign_identity + cosign_issuer for keyless verification.
+verify_signatures: false
+cosign_identity: ""
+cosign_issuer: ""
+cosign_public_key: ""
 hook_timeout: 5m
 circuit_breaker_threshold: 3
 circuit_breaker_cooldown: 10m
@@ -84,6 +115,10 @@ You can also configure Dockhand using environment variables (handy for Docker Co
 
 - `DOCKHAND_POLL_INTERVAL` (duration, e.g. `10m`)
 - `DOCKHAND_PATCH_WINDOW` (string, e.g. `00:00-02:00`)
+- `DOCKHAND_PATCH_WINDOW_TIMEZONE` (IANA timezone for the patch window, e.g. `Europe/Berlin`; empty = local time)
+- `DOCKHAND_SCHEDULE_CRON` (5-field cron, e.g. `0 3 * * *`; when set, updates only run when both the window and the cron match)
+- `DOCKHAND_QUIET_HOURS` (string, e.g. `22:00-07:00`) — suppresses non-failure notifications in that window
+- `DOCKHAND_QUIET_HOURS_TIMEZONE` (IANA timezone for quiet hours)
 - `DOCKHAND_MANAGE_LATEST_ONLY` (bool, `true`/`false`)
 - `DOCKHAND_OPT_OUT` (bool, `true`/`false`)
 - `DOCKHAND_DRY_RUN` (bool, `true`/`false`) — detect updates but do not apply changes
@@ -93,11 +128,26 @@ You can also configure Dockhand using environment variables (handy for Docker Co
 - `DOCKHAND_SANITIZE_NAMES` (bool, `true`/`false`, default: `true`) — when true, Docker container names are normalized (lowercased and stripped of disallowed characters)
 - `DOCKHAND_METRICS_ENABLED` (bool, `true`/`false`, default: `false`) — enable built-in metrics server (Prometheus + JSON status)
 - `DOCKHAND_METRICS_PORT` (int, e.g. `9090`) — port for metrics server
+- `DOCKHAND_METRICS_TLS_CERT`, `DOCKHAND_METRICS_TLS_KEY` (string) — optional TLS certificate/key for the metrics server
+- `DOCKHAND_PIN_DIGESTS` (bool, `true`/`false`, default: `false`) — recreate containers pinned to the pulled image digest instead of a mutable tag
+- `DOCKHAND_MAX_CONCURRENT_UPDATES` (int, default: `1`) — how many containers are processed in parallel
+- `DOCKHAND_DOCKER_HOSTS` (comma-separated list) — Docker daemon endpoints to manage (e.g. `unix:///var/run/docker.sock,tcp://192.168.1.5:2375`); empty means the local socket. When no endpoint is configured, `DOCKER_HOST`, then `PODMAN_HOST`, then rootless sockets under `$XDG_RUNTIME_DIR` (Podman/Docker), then `/var/run/docker.sock` are used.
+- `DOCKHAND_MANAGE_COMPOSE` (bool, `true`/`false`, default: `true`) — when false, containers created by Docker Compose are left alone
+- `DOCKHAND_SELF_UPDATE` (`auto`/`off`, default: `auto`) — whether Dockhand may update its own container
+- `DOCKHAND_SELF_CONTAINER` (string) — container ID or name to use as Dockhand's own identity when hostname detection isn't possible
+- `DOCKHAND_REGISTRY_USER`, `DOCKHAND_REGISTRY_PASS` (string) — global registry credentials for private images
+- `DOCKHAND_REGISTRY_AUTH_<HOST>` (string, `user:pass` or a bare token) — per-registry credentials; `<HOST>` is upper-cased with `.`, `-` and `:` replaced by `_`, e.g. `DOCKHAND_REGISTRY_AUTH_GHCR_IO`, `DOCKHAND_REGISTRY_AUTH_DOCKER_IO`. Per-registry values win over the global credentials.
 - `DOCKHAND_INFLUX_URL` (string) — optional InfluxDB v2 endpoint for pushing historical metrics
 - `DOCKHAND_INFLUX_BUCKET`, `DOCKHAND_INFLUX_ORG`, `DOCKHAND_INFLUX_TOKEN` — Influx configuration (used if `DOCKHAND_INFLUX_URL` is set)
 - `DOCKHAND_STATE_DIR` (string) — optional directory to store Dockhand state files (used to record rename operations for safe recovery); **default:** `/var/lib/dockhand` on Unix-like systems (falls back to current working directory if `/var/lib/dockhand` is not writable). When running Dockhand in a container, map this directory to a persistent volume (e.g., `- DOCKHAND_STATE_DIR=/var/lib/dockhand` with a `volumes:` entry in docker-compose).
 - `DOCKHAND_INFLUX_INTERVAL` (duration, e.g. `1m`)
 - `DOCKHAND_HOOK_TIMEOUT` (duration, e.g. `30s` or `5m`) — timeout for any container-level `dockhand.pre-update` hook; default: `5m`
+- `DOCKHAND_VERIFY_TIMEOUT` (duration, default: `60s`) — bounds container health verification and image signature verification
+- `DOCKHAND_VERIFY_SIGNATURES` (bool, default: `false`) — verify image signatures (in-process via sigstore) before updating
+- `DOCKHAND_COSIGN_IDENTITY`, `DOCKHAND_COSIGN_ISSUER` (string) — expected keyless certificate identity and OIDC issuer
+- `DOCKHAND_COSIGN_PUBLIC_KEY` (string) — path to a PEM public key for key-based verification (alternative to identity/issuer)
+- `DOCKHAND_ROLLBACK_RETENTION` (string, default: `none`) — keep replaced containers for manual rollback: `keep-last:N`, `age:DURATION` or `keep-last:N,age:DURATION`
+- `DOCKHAND_IMAGE_CLEANUP` (string, default: `old`) — image cleanup policy after an update: `old`, `none`, `keep-last:N` or `age:DURATION`
 
 - `DOCKHAND_HOST_SOCKET_PATH` (string) — optional path to the Docker socket on the *host* machine. Use this when the host socket is located in a non-standard path (e.g., rootless Docker or NAS setups). Default: `/var/run/docker.sock`. When set, ensure you mount that host path into the container at `/var/run/docker.sock` (e.g., `- /volume1/custom/docker.sock:/var/run/docker.sock`).
 - `DOCKHAND_CIRCUIT_BREAKER_THRESHOLD` (int) — number of repeated pull failures before suppressing further failure notifications for the same image; default: `3`
@@ -118,10 +168,25 @@ Notifier-related env vars (examples):
 
 Notification services supported (via config/env): Discord, Slack, Teams, Telegram, Mastodon, Email (SMTP), Generic Webhook, Gotify, Pushover, Apprise. Configure them via the `Config` fields or environment variables (e.g. `DOCKHAND_DISCORD_WEBHOOK`, `DOCKHAND_GOTIFY_URL`, `DOCKHAND_PUSHOVER_TOKEN`, `DOCKHAND_GENERIC_WEBHOOK_URL`, `DOCKHAND_APPRISE_URL`).
 
+Container labels
+
+Dockhand reads these labels from a container:
+
+- `dockhand.enable=true` / `dockhand.disable=true` — force management on/off (default depends on `opt_out`).
+- `dockhand.policy="14.x"` (or any semver constraint) — resolve the newest matching tag instead of the current tag.
+- `dockhand.pin=true` — pin the update to the pulled image digest.
+- `dockhand.patch_window="00:00-02:00"` — per-container patch window override.
+- `dockhand.depends_on="db,cache"` — update dependencies first (comma-separated container names or IDs).
+- `dockhand.pre-update="pg_dump ..."` / `dockhand.post-update="..."` — lifecycle hooks run with `sh -c` inside the container.
+- `dockhand.check.http="http://localhost:8080/health"` / `dockhand.check.tcp="localhost:5432"` — extra post-start health checks.
+- `dockhand.source_image` and `dockhand.worker` are managed internally by Dockhand.
+
+Watchtower-compatible labels are also honored (Dockhand labels take precedence): `com.centurylinklabs.watchtower.enable`, `.monitor-only`, `.no-pull`, `.stop-timeout`, `.lifecycle-pre-check`, `.lifecycle-post-check`.
+
 Behavior details
 
 - Patch window: By default, the patch window is empty, meaning Dockhand will apply updates immediately (24/7) whenever they are detected. To restrict updates to a safe time (e.g., midnight), set `patch_window: "00:00-02:00"`.
-- Safe recovery: Dockhand will attempt to recover containers left in an `-old-` renamed state only if it previously recorded the rename operation (to avoid interfering with externally renamed containers). Rename records are stored in a small state file (by default under the OS temporary directory). You can set `DOCKHAND_STATE_DIR` to control where the state file is stored.
+- Safe recovery: Dockhand will attempt to recover containers left in an `-old-` renamed state only if it previously recorded the rename operation (to avoid interfering with externally renamed containers). Rename records are stored in a small state file under `/var/lib/dockhand` by default (falling back to the working directory, then the OS temporary directory, when that is not writable). You can set `DOCKHAND_STATE_DIR` to control where the state file is stored.
 - Notifications: when a container update succeeds or fails, Dockhand will send notifier messages to configured services (Discord/Slack/Teams/Generic webhook, etc.). Notifications are sent asynchronously so slow providers won't block updates; on shutdown Dockhand waits up to 5s for pending notifications to complete. For Generic webhooks the payload is a simple title/message/agent JSON object. Sample Generic payload:
 
 ```json
@@ -150,9 +215,15 @@ Registry authentication
 CLI flags
 
 - `--config` (string): path to a YAML/JSON configuration file (overrides defaults).
-- `--poll-interval` (duration): interval between update checks (e.g. `10m`, `1h`). Default: 5 minutes.
+- `--poll-interval` (duration): interval between update checks (e.g. `10m`, `1h`). Default: 10 minutes.
 - `--run-once`: run a single reconciliation pass and exit (useful in cron jobs).
 - `--dry-run`: detect available updates and send notifications, but do not apply changes (safe testing mode).
+- `--version`: print the version (and VCS commit when built from a checkout) and exit.
+- `--healthcheck`: check that the daemon looks healthy (metrics `/status` when metrics are enabled, otherwise config + state-directory writability) and exit 0/1. Used by the container `HEALTHCHECK`.
+- `--rollback <container-name-or-id>`: restore a container retained by `rollback_retention` and exit.
+- `--list-rollbacks`: print the retained rollback points and exit.
+
+Sending `SIGHUP` (e.g. `docker kill -s HUP dockhand` or `systemctl reload dockhand`) reloads the config file and environment; fields that cannot be changed live (Docker clients, notifier transports, metrics, resolver credentials) require a restart.
 
 - Image cleanup: after a successful update Dockhand will attempt to remove the old image (best-effort) to reclaim disk space; failures are logged but won't stop progress.
 
@@ -185,7 +256,6 @@ Running Dockhand as non-root with Docker socket access
 Docker Compose example
 
 ```yaml
-version: '3.8'
 services:
   dockhand:
     image: izm1chael/dockhand:latest

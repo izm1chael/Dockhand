@@ -10,6 +10,8 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+
+	"github.com/dockhand/dockhand/internal/logging"
 )
 
 // 1. Internal State (Source of Truth)
@@ -180,7 +182,6 @@ type StatsSnapshot struct {
 // internal counters and timestamps.
 func GetSnapshot() StatsSnapshot {
 	ts := atomic.LoadInt64(&lastRun)
-	lastRunHuman := time.Unix(ts, 0).Format(time.RFC3339)
 	return StatsSnapshot{
 		Updates:           atomic.LoadInt64(&updates),
 		UpdatesFailed:     atomic.LoadInt64(&updatesFailed),
@@ -190,8 +191,17 @@ func GetSnapshot() StatsSnapshot {
 		ImagePullsSuccess: atomic.LoadInt64(&imagePullsSuccess),
 		ImagePullsFailure: atomic.LoadInt64(&imagePullsFailure),
 		LastRun:           ts,
-		LastRunHuman:      lastRunHuman,
+		LastRunHuman:      formatLastRun(ts),
 	}
+}
+
+// formatLastRun renders a Unix timestamp for humans. A zero (or negative)
+// timestamp means no run has happened yet. Timestamps are always UTC.
+func formatLastRun(ts int64) string {
+	if ts <= 0 {
+		return "never"
+	}
+	return time.Unix(ts, 0).UTC().Format(time.RFC3339)
 }
 
 // 5. Handlers
@@ -200,10 +210,17 @@ func GetSnapshot() StatsSnapshot {
 func PromHandler() http.Handler { return promhttp.Handler() }
 
 // JSONHandler returns an HTTP handler that serves the current metrics as
-// a JSON-encoded StatsSnapshot.
+// a JSON-encoded StatsSnapshot. Only GET and HEAD are accepted.
 func JSONHandler() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(GetSnapshot())
+		if err := json.NewEncoder(w).Encode(GetSnapshot()); err != nil {
+			logging.Get().Error().Err(err).Msg("failed to encode metrics JSON")
+		}
 	})
 }

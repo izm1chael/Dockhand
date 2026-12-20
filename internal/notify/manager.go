@@ -5,6 +5,7 @@ import (
 	"context"
 	crand "crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
@@ -25,8 +26,9 @@ var notifierBaseBackoff = 100 * time.Millisecond
 // notifierBackoffJitter adds up to this random duration to backoff (to avoid thundering herd)
 var notifierBackoffJitter = 0 * time.Millisecond
 
-// sleepHook is used in tests to avoid sleeping for real
-var sleepHook = time.Sleep
+// sleepHook, when non-nil, replaces the timer wait in tests. Production code
+// leaves it nil so backoff waits use a context-aware timer.
+var sleepHook func(time.Duration)
 
 // Service is the interface all notifiers must implement
 type Service interface {
@@ -37,7 +39,7 @@ type Service interface {
 // MultiNotifier bundles all active services
 type MultiNotifier struct {
 	services []Service
-	// lastSent tracks last successful send per service name
+	// lastSent tracks last dispatch per service name (reserved at dispatch time)
 	lastSent map[string]time.Time
 	// cooldown applies to all services by default; can be overridden in tests
 	cooldown time.Duration
@@ -45,10 +47,17 @@ type MultiNotifier struct {
 	providerCooldowns map[string]time.Duration
 	mu                sync.Mutex
 	wg                sync.WaitGroup
+	// closing is set while Wait is draining so no new sends are registered.
+	closing bool
 }
+
+// httpClient is shared by notifiers so connections can be reused.
+var httpClient = &http.Client{Timeout: 10 * time.Second}
 
 // SetProviderCooldown sets a cooldown for a named provider (by Service.Name())
 func (m *MultiNotifier) SetProviderCooldown(name string, d time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.providerCooldowns == nil {
 		m.providerCooldowns = make(map[string]time.Duration)
 	}
@@ -57,19 +66,36 @@ func (m *MultiNotifier) SetProviderCooldown(name string, d time.Duration) {
 
 // ProviderCooldown returns the cooldown for a given provider or the global default
 func (m *MultiNotifier) ProviderCooldown(name string) time.Duration {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.providerCooldownLocked(name)
+}
+
+// providerCooldownLocked returns the provider cooldown; caller must hold m.mu.
+func (m *MultiNotifier) providerCooldownLocked(name string) time.Duration {
 	if v, ok := m.providerCooldowns[name]; ok {
 		return v
 	}
 	return m.cooldown
 }
+
 // NewMultiNotifier returns a MultiNotifier with default cooldown settings.
 func NewMultiNotifier() *MultiNotifier {
 	return &MultiNotifier{services: make([]Service, 0), lastSent: make(map[string]time.Time), cooldown: DefaultNotifierCooldown}
 }
 
 // Wait waits for pending notification sends to complete or until the provided
-// context is cancelled.
+// context is cancelled. New sends are not registered while waiting.
 func (m *MultiNotifier) Wait(ctx context.Context) error {
+	m.mu.Lock()
+	m.closing = true
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.closing = false
+		m.mu.Unlock()
+	}()
+
 	done := make(chan struct{})
 	go func() {
 		m.wg.Wait()
@@ -85,38 +111,72 @@ func (m *MultiNotifier) Wait(ctx context.Context) error {
 
 // Add appends a non-nil Service to the notifier's list of active services.
 func (m *MultiNotifier) Add(s Service) {
-	if s != nil {
-		m.services = append(m.services, s)
+	if s == nil {
+		return
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.services = append(m.services, s)
 }
 
 // Len returns the number of registered notification services.
 func (m *MultiNotifier) Len() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	return len(m.services)
 }
 
 // SetCooldown allows tests or callers to adjust global cooldown
 func (m *MultiNotifier) SetCooldown(d time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.cooldown = d
 }
 
 // ResetLastSent resets the last-sent timestamp for a service (tests)
 func (m *MultiNotifier) ResetLastSent(name string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	delete(m.lastSent, name)
+}
+
+// startSend reserves the cooldown slot and registers the send atomically.
+// It returns false when the service is cooling down or the notifier is shutting down.
+func (m *MultiNotifier) startSend(name string, now time.Time) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closing {
+		return false
+	}
+	if m.lastSent == nil {
+		m.lastSent = make(map[string]time.Time)
+	}
+	if last, ok := m.lastSent[name]; ok {
+		elapsed := now.Sub(last)
+		// A negative elapsed time means the clock moved backwards; treat it as expired.
+		if elapsed >= 0 && elapsed < m.providerCooldownLocked(name) {
+			return false
+		}
+	}
+	m.lastSent[name] = now
+	m.wg.Add(1)
+	return true
 }
 
 // Send sends notifications to all services with per-service retries and a cooldown to avoid spamming.
 func (m *MultiNotifier) Send(ctx context.Context, title, message string) {
 	now := time.Now()
-	for _, s := range m.services {
+	m.mu.Lock()
+	services := append([]Service(nil), m.services...)
+	m.mu.Unlock()
+	for _, s := range services {
 		name := s.Name()
-		m.wg.Add(1)
+		if !m.startSend(name, now) {
+			logging.Get().Warn().Str("service", name).Msg("skipping notification due to cooldown or shutdown")
+			continue
+		}
 		go func(svc Service, svcName string) {
 			defer m.wg.Done()
-			if m.shouldSkipDueToCooldown(svcName, now) {
-				logging.Get().Warn().Str("service", svcName).Msg("skipping notification due to cooldown")
-				return
-			}
 			if err := m.sendWithRetries(ctx, svc, title, message, svcName); err != nil {
 				logging.Get().Error().Err(err).Str("service", svcName).Msg("all notification retries failed")
 			}
@@ -124,48 +184,71 @@ func (m *MultiNotifier) Send(ctx context.Context, title, message string) {
 	}
 }
 
-// shouldSkipDueToCooldown returns true when a service should be skipped due to cooldown
-func (m *MultiNotifier) shouldSkipDueToCooldown(name string, now time.Time) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if last, ok := m.lastSent[name]; ok {
-		if now.Sub(last) < m.ProviderCooldown(name) {
-			return true
-		}
+// httpStatusError is returned when an HTTP request completes with a non-2xx
+// status so the retry loop can classify it as transient or permanent.
+type httpStatusError struct{ code int }
+
+func (e *httpStatusError) Error() string { return fmt.Sprintf("api returned status %d", e.code) }
+
+// isRetryable reports whether err is worth retrying. HTTP 429 and HTTP 5xx
+// are transient, while other HTTP 4xx responses and context errors are
+// permanent. Network errors and opaque provider errors keep the historical
+// retry behavior.
+func isRetryable(err error) bool {
+	if err == nil {
+		return false
 	}
-	return false
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var statusErr *httpStatusError
+	if errors.As(err, &statusErr) {
+		return statusErr.code == http.StatusTooManyRequests || statusErr.code >= 500
+	}
+	return true
+}
+
+// waitBackoff waits for d or until ctx is cancelled, whichever comes first.
+func waitBackoff(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if sleepHook != nil {
+		sleepHook(d)
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // sendWithRetries attempts to send a notification with retries and backoff. Returns last error if any.
 func (m *MultiNotifier) sendWithRetries(ctx context.Context, s Service, title, message, name string) error {
 	var lastErr error
 	for attempt := 1; attempt <= notifierMaxRetries; attempt++ {
-		if err := s.Send(ctx, title, message); err != nil {
-			lastErr = err
-			logging.Get().Warn().Err(err).Str("service", name).Int("attempt", attempt).Msg("notification attempt failed")
-			if attempt < notifierMaxRetries {
-				// context-aware sleep: allow cancellation via ctx, but use sleepHook to speed tests.
-				d := m.backoffDuration(attempt)
-				dCh := make(chan struct{})
-				go func() {
-					sleepHook(d)
-					close(dCh)
-				}()
-				select {
-				case <-dCh:
-					// slept; continue
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-			}
-			continue
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		// success
-		m.mu.Lock()
-		m.lastSent[name] = time.Now()
-		m.mu.Unlock()
-		logging.Get().Debug().Str("service", name).Msg("notification sent")
-		return nil
+		err := s.Send(ctx, title, message)
+		if err == nil {
+			logging.Get().Debug().Str("service", name).Msg("notification sent")
+			return nil
+		}
+		lastErr = err
+		logging.Get().Warn().Err(err).Str("service", name).Int("attempt", attempt).Msg("notification attempt failed")
+		if !isRetryable(err) {
+			return err
+		}
+		if attempt < notifierMaxRetries {
+			if err := waitBackoff(ctx, m.backoffDuration(attempt)); err != nil {
+				return err
+			}
+		}
 	}
 	return lastErr
 }
@@ -195,15 +278,15 @@ func postJSON(ctx context.Context, url string, data interface{}) error {
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := httpClient
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode >= 300 {
-		return fmt.Errorf("api returned status %d", resp.StatusCode)
+		return &httpStatusError{code: resp.StatusCode}
 	}
 	return nil
 }

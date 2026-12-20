@@ -7,6 +7,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,58 +26,201 @@ const (
 type fakeClient struct {
 	pulledID      string
 	PullImageFunc func(ctx context.Context, image string) (string, string, error)
-	recreated     int
 	containers    []docker.Container
-	removedImages []string
-	lastOpts      docker.RecreateOptions
 	failRecreate  bool
+	// RecreateFunc, when set, runs after the attempt is recorded. Returning an
+	// error simulates a failed update.
+	RecreateFunc func(ctx context.Context, c docker.Container, newImage string, opts docker.RecreateOptions) error
 
-	// self-update test hooks
-	spawnedWorker  bool
-	spawnedName    string
-	spawnedImage   string
-	spawnedCmd     []string
-	spawnedBinds   []string
+	// mu guards the fields written by the daemon's concurrent update
+	// goroutines. Tests read them after RunOnce, which waits for every
+	// goroutine to finish.
+	mu             sync.Mutex
+	recreated      int
+	removedImages  []string
+	lastOpts       docker.RecreateOptions
 	replacedTarget string
+
+	// self-update test hooks (guarded by spawnMu because the daemon writes
+	// them while handling containers)
+	spawnMu              sync.Mutex
+	spawnedWorker        bool
+	spawnedName          string
+	spawnedImage         string
+	spawnedCmd           []string
+	spawnedBinds         []string
+	spawnedEnv           []string
+	spawnedLabels        map[string]string
+	spawnedRestartPolicy string
+	spawnedAutoRemove    bool
+	spawnCount           int
+	// stoppedWorkers are containers visible through ListAllContainers but not
+	// ListRunningContainers (a worker that exited without being removed).
+	stoppedWorkers    []docker.Container
+	removedContainers []string
+	// restart policy reported by the optional inspector capability
+	targetRestartPolicy string
+	targetMaxRetries    int
+	// pullCount counts PullImage calls (guarded by mu).
+	pullCount int
+}
+
+// recreateCount returns how many recreate attempts were recorded.
+func (f *fakeClient) recreateCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.recreated
+}
+
+// lastOptions returns the options of the last recreate attempt.
+func (f *fakeClient) lastOptions() docker.RecreateOptions {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lastOpts
+}
+
+// workerSnapshot returns a consistent copy of the self-update hook fields.
+func (f *fakeClient) workerSnapshot() (bool, string, []string, []string, []string) {
+	f.spawnMu.Lock()
+	defer f.spawnMu.Unlock()
+	return f.spawnedWorker, f.spawnedImage, append([]string(nil), f.spawnedCmd...), append([]string(nil), f.spawnedBinds...), append([]string(nil), f.spawnedEnv...)
 }
 
 func (f *fakeClient) RemoveImage(ctx context.Context, imageID string) error {
+	f.mu.Lock()
 	f.removedImages = append(f.removedImages, imageID)
+	f.mu.Unlock()
 	return nil
 }
 
 func (f *fakeClient) SpawnWorker(ctx context.Context, image string, cmd []string, opts docker.WorkerOptions) (string, error) {
+	f.spawnMu.Lock()
+	defer f.spawnMu.Unlock()
+	// Mimic Docker's unique container name constraint.
+	all := append(append([]docker.Container(nil), f.containers...), f.stoppedWorkers...)
+	for _, c := range all {
+		for _, n := range c.Names {
+			if strings.TrimPrefix(n, "/") == opts.Name {
+				return "", fmt.Errorf("create worker: Conflict. The container name %q is already in use", opts.Name)
+			}
+		}
+	}
+	f.spawnCount++
 	f.spawnedWorker = true
 	f.spawnedName = opts.Name
 	f.spawnedImage = image
 	f.spawnedCmd = cmd
 	f.spawnedBinds = opts.Binds
+	f.spawnedEnv = opts.Env
+	f.spawnedLabels = opts.Labels
+	f.spawnedRestartPolicy = opts.RestartPolicy
+	f.spawnedAutoRemove = opts.AutoRemove
+	f.containers = append(f.containers, docker.Container{
+		ID:     "worker-1",
+		Image:  image,
+		Labels: opts.Labels,
+		Names:  []string{"/" + opts.Name},
+	})
 	return "worker-1", nil
 }
 
+// RemoveContainer is the optional capability used to clear a stopped worker.
+func (f *fakeClient) RemoveContainer(ctx context.Context, containerID string) error {
+	f.spawnMu.Lock()
+	defer f.spawnMu.Unlock()
+	f.removedContainers = append(f.removedContainers, containerID)
+	kept := f.containers[:0]
+	for _, c := range f.containers {
+		if c.ID != containerID {
+			kept = append(kept, c)
+		}
+	}
+	f.containers = kept
+	keptStopped := f.stoppedWorkers[:0]
+	for _, c := range f.stoppedWorkers {
+		if c.ID != containerID {
+			keptStopped = append(keptStopped, c)
+		}
+	}
+	f.stoppedWorkers = keptStopped
+	return nil
+}
+
+// InspectRestartPolicy is the optional capability used to record the target's
+// restart policy in worker labels.
+func (f *fakeClient) InspectRestartPolicy(ctx context.Context, containerID string) (string, int, error) {
+	f.spawnMu.Lock()
+	defer f.spawnMu.Unlock()
+	return f.targetRestartPolicy, f.targetMaxRetries, nil
+}
+
+// workerOptionsSnapshot returns the recorded worker options.
+func (f *fakeClient) workerOptionsSnapshot() (int, docker.WorkerOptions) {
+	f.spawnMu.Lock()
+	defer f.spawnMu.Unlock()
+	return f.spawnCount, docker.WorkerOptions{
+		Name:          f.spawnedName,
+		Binds:         append([]string(nil), f.spawnedBinds...),
+		Labels:        f.spawnedLabels,
+		Env:           append([]string(nil), f.spawnedEnv...),
+		RestartPolicy: f.spawnedRestartPolicy,
+		AutoRemove:    f.spawnedAutoRemove,
+	}
+}
+
+// removedWorkerList returns the IDs removed through the optional capability.
+func (f *fakeClient) removedWorkerList() []string {
+	f.spawnMu.Lock()
+	defer f.spawnMu.Unlock()
+	return append([]string(nil), f.removedContainers...)
+}
+
+// pulls returns how many image pulls were attempted.
+func (f *fakeClient) pulls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.pullCount
+}
+
 func (f *fakeClient) ReplaceContainer(ctx context.Context, targetID, newImage string) error {
+	f.mu.Lock()
 	f.replacedTarget = targetID
+	f.mu.Unlock()
 	return nil
 }
 
 func (f *fakeClient) RenameContainer(ctx context.Context, containerID, newName string) error {
 	// reuse map-like slice for simplicity; record rename with a prefix
+	f.mu.Lock()
 	f.removedImages = append(f.removedImages, fmt.Sprintf("renamed:%s->%s", containerID, newName))
+	f.mu.Unlock()
 	return nil
 }
 
 func (f *fakeClient) RecreateContainer(ctx context.Context, c docker.Container, newImage string, opts docker.RecreateOptions) error {
+	f.mu.Lock()
 	f.lastOpts = opts
+	f.recreated++
+	f.mu.Unlock()
+	if f.RecreateFunc != nil {
+		return f.RecreateFunc(ctx, c, newImage, opts)
+	}
 	if f.failRecreate {
 		return fmt.Errorf("simulated recreate failure")
 	}
-	f.recreated++
 	return nil
 }
 
 func (f *fakeClient) ListRunningContainers(ctx context.Context) ([]docker.Container, error) {
+	f.spawnMu.Lock()
+	defer f.spawnMu.Unlock()
+	return f.runningLocked(), nil
+}
+
+// runningLocked returns the running containers; spawnMu must be held.
+func (f *fakeClient) runningLocked() []docker.Container {
 	if len(f.containers) > 0 {
-		return f.containers, nil
+		return append([]docker.Container(nil), f.containers...)
 	}
 	c := docker.Container{
 		ID:      "c1",
@@ -83,18 +229,23 @@ func (f *fakeClient) ListRunningContainers(ctx context.Context) ([]docker.Contai
 		Labels:  map[string]string{},
 		Names:   []string{"/c1"},
 	}
-	return []docker.Container{c}, nil
+	return []docker.Container{c}
 }
 
 func (f *fakeClient) ListAllContainers(ctx context.Context) ([]docker.Container, error) {
-	// For tests, ListAllContainers behaves the same as ListRunningContainers
-	return f.ListRunningContainers(ctx)
+	f.spawnMu.Lock()
+	defer f.spawnMu.Unlock()
+	all := f.runningLocked()
+	return append(all, f.stoppedWorkers...), nil
 }
 
 func (f *fakeClient) PullImage(ctx context.Context, image string) (string, string, error) {
 	if f.PullImageFunc != nil {
 		return f.PullImageFunc(ctx, image)
 	}
+	f.mu.Lock()
+	f.pullCount++
+	f.mu.Unlock()
 	return f.pulledID, "", nil
 }
 
@@ -151,11 +302,11 @@ func TestDaemonRespectsPatchWindow(t *testing.T) {
 func TestDaemonNotifiesOnSuccess(t *testing.T) {
 	var payload map[string]interface{}
 	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		defer r.Body.Close()
+		defer func() { _ = r.Body.Close() }()
 		b, _ := io.ReadAll(r.Body)
 		_ = json.Unmarshal(b, &payload)
 		w.WriteHeader(200)
-		w.Write([]byte("ok"))
+		_, _ = w.Write([]byte("ok"))
 	}))
 	defer h.Close()
 
@@ -251,11 +402,11 @@ func TestDaemonNotifiesOnFailure(t *testing.T) {
 	cfg.PatchWindow = fullDayWindow
 	var payload map[string]interface{}
 	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		defer r.Body.Close()
+		defer func() { _ = r.Body.Close() }()
 		b, _ := io.ReadAll(r.Body)
 		_ = json.Unmarshal(b, &payload)
 		w.WriteHeader(200)
-		w.Write([]byte("ok"))
+		_, _ = w.Write([]byte("ok"))
 	}))
 	defer h.Close()
 	cfg.GenericWebhookURL = h.URL
@@ -308,47 +459,57 @@ func TestDaemonTriggersSelfUpdate(t *testing.T) {
 	}}}
 	cfg := config.DefaultConfig()
 	cfg.PatchWindow = fullDayWindow
-	d := New(cfg, []Host{{Name: "test", Client: fc}})
-	// Prevent os.Exit in test by setting a no-op exit function.
-	// This avoids terminating the test process while still making intent clear.
+	t.Setenv("DOCKHAND_REGISTRY_USER", "alice")
+	t.Setenv("DOCKHAND_SANITIZE_NAMES", "false")
+	d := New(cfg, []Host{{Name: "local", Client: fc}})
+	d.inContainer = func() bool { return true }
+	d.hostname = func() (string, error) { return "c4", nil }
+	// A no-op exit function keeps a regression from terminating the test.
 	d.exitFunc = func(code int) { /* no-op: prevents terminating the test process */ }
 	d.RunOnce()
-	// allow some time for goroutine to spawn worker
-	for i := 0; i < 10; i++ {
-		if fc.spawnedWorker {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if !fc.spawnedWorker {
+
+	spawnedWorker, spawnedImage, spawnedCmd, spawnedBinds, spawnedEnv := fc.workerSnapshot()
+	if !spawnedWorker {
 		t.Fatalf("expected worker to be spawned for self-update")
 	}
-	if fc.spawnedImage != testNewImage {
-		t.Fatalf("expected worker to be spawned with image %s, got %s", testNewImage, fc.spawnedImage)
+	if spawnedImage != "dockhand:latest" {
+		t.Fatalf("expected worker to be spawned with the daemon's current image dockhand:latest, got %s", spawnedImage)
 	}
 	// Ensure the worker was spawned with the expected socket bind
 	expectedBind := fmt.Sprintf("%s:/var/run/docker.sock", cfg.HostSocketPath)
-	if len(fc.spawnedBinds) == 0 || fc.spawnedBinds[0] != expectedBind {
-		t.Fatalf("expected worker bind to be %s, got %v", expectedBind, fc.spawnedBinds)
+	if len(spawnedBinds) == 0 || spawnedBinds[0] != expectedBind {
+		t.Fatalf("expected worker bind to be %s, got %v", expectedBind, spawnedBinds)
 	}
 	foundTarget := false
-	for _, a := range fc.spawnedCmd {
+	for _, a := range spawnedCmd {
 		if a == "--self-update-worker" {
 			foundTarget = true
 		}
 	}
 	if !foundTarget {
-		t.Fatalf("expected worker command to include --self-update-worker, got %v", fc.spawnedCmd)
+		t.Fatalf("expected worker command to include --self-update-worker, got %v", spawnedCmd)
+	}
+	foundUser := false
+	for _, kv := range spawnedEnv {
+		if kv == "DOCKHAND_REGISTRY_USER=alice" {
+			foundUser = true
+		}
+		if !strings.HasPrefix(kv, "DOCKHAND_") {
+			t.Fatalf("worker env leaked non-DOCKHAND variable %q", kv)
+		}
+	}
+	if !foundUser {
+		t.Fatalf("expected worker env to inherit DOCKHAND_REGISTRY_USER, got %v", spawnedEnv)
 	}
 }
 
 func TestStopCancelsInFlightOperations(t *testing.T) {
 	// Simulate a long-running PullImage that respects ctx cancellation
 	called := make(chan struct{})
-	failedCount := 0
+	var failedCount atomic.Int32
 	fc := &fakeClient{pulledID: ""}
 	fc.PullImageFunc = func(ctx context.Context, image string) (string, string, error) {
-		failedCount++
+		failedCount.Add(1)
 		close(called)
 		<-ctx.Done()
 		return "", "", ctx.Err()
@@ -372,18 +533,18 @@ func TestStopCancelsInFlightOperations(t *testing.T) {
 	defer cancel()
 	d.Stop(stopCtx)
 	// ensure the fake PullImage observed a cancellation (failedCount should be >0)
-	if failedCount == 0 {
+	if failedCount.Load() == 0 {
 		t.Fatalf("expected PullImage to be invoked at least once")
 	}
 }
 
 func TestCircuitBreakerSuppressesRepeatedPullFailures(t *testing.T) {
-	var received int
+	var received atomic.Int32
 	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		defer r.Body.Close()
-		received++
+		defer func() { _ = r.Body.Close() }()
+		received.Add(1)
 		w.WriteHeader(200)
-		w.Write([]byte("ok"))
+		_, _ = w.Write([]byte("ok"))
 	}))
 	defer h.Close()
 
@@ -398,6 +559,8 @@ func TestCircuitBreakerSuppressesRepeatedPullFailures(t *testing.T) {
 	cfg.CircuitBreakerCooldown = 1 * time.Second
 	cfg.GenericWebhookURL = h.URL
 	d := New(cfg, []Host{{Name: "test", Client: fc}})
+	// This test is about the circuit breaker, not the notifier cooldown.
+	d.notifier.SetCooldown(0)
 	// Run 5 passes quickly – expect notifications for first failure, then suppressed
 	for i := 0; i < 5; i++ {
 		d.RunOnce()
@@ -409,8 +572,8 @@ func TestCircuitBreakerSuppressesRepeatedPullFailures(t *testing.T) {
 		t.Fatalf(waitFailMsg, err)
 	}
 	// With threshold=3 we expect notifications for the first 3 failures, then suppression
-	if received != 3 {
-		t.Fatalf("expected 3 notifications due to circuit breaker threshold, got %d", received)
+	if got := received.Load(); got != 3 {
+		t.Fatalf("expected 3 notifications due to circuit breaker threshold, got %d", got)
 	}
 	// wait for cooldown to expire and trigger another failure -> notification should be sent again
 	time.Sleep(1100 * time.Millisecond)
@@ -420,7 +583,7 @@ func TestCircuitBreakerSuppressesRepeatedPullFailures(t *testing.T) {
 	if err := d.notifier.Wait(ctx2); err != nil {
 		t.Fatalf(waitFailMsg, err)
 	}
-	if received < 4 {
-		t.Fatalf("expected notification after cooldown, got %d", received)
+	if got := received.Load(); got < 4 {
+		t.Fatalf("expected notification after cooldown, got %d", got)
 	}
 }

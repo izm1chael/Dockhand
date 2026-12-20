@@ -17,11 +17,11 @@ func TestDaemonDryRunSkipsRecreate(t *testing.T) {
 	called := false
 	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		called = true
-		defer r.Body.Close()
+		defer func() { _ = r.Body.Close() }()
 		b, _ := io.ReadAll(r.Body)
 		_ = json.Unmarshal(b, &payload)
 		w.WriteHeader(200)
-		w.Write([]byte("ok"))
+		_, _ = w.Write([]byte("ok"))
 	}))
 	defer h.Close()
 
